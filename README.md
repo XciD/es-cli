@@ -174,6 +174,9 @@ es-cli kql logs 'status:error' --from '2024-01-01T00:00:00Z' --to '2024-01-02T00
 es-cli kql audit 'owner/repo-name'
 ```
 
+`kql` refuses an ES|QL query (`FROM ... | ...`) and points to `es-cli esql`: sent as KQL it would be
+a full-text search, with the time range in its `WHERE` clause ignored.
+
 ## License
 
 MIT
