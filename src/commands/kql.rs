@@ -68,7 +68,53 @@ fn uppercase_boolean_operators(query: &str) -> String {
     out
 }
 
+/// ES|QL source commands. A query that opens with one of these and then pipes
+/// into another command is ES|QL, not KQL.
+const ESQL_SOURCE_COMMANDS: [&str; 5] = ["from", "row", "show", "ts", "metrics"];
+
+/// Tell an ES|QL query from a KQL one. `query_string` does not reject ES|QL
+/// text: it runs it as a full-text search for every word in it, and the time
+/// range written in its `WHERE` clause is searched as text instead of applied,
+/// so the search covers the whole index and returns nothing useful. ES|QL is
+/// recognised by its shape: a source command first, then a pipe outside quotes.
+fn looks_like_esql(query: &str) -> bool {
+    let mut words = query.split_whitespace();
+    let starts_with_source_command = words.next().is_some_and(|first| {
+        ESQL_SOURCE_COMMANDS
+            .iter()
+            .any(|command| first.eq_ignore_ascii_case(command))
+    }) && words.next().is_some();
+    if !starts_with_source_command {
+        return false;
+    }
+
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for character in query.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match character {
+            '\\' => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            '|' if !in_quotes => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 pub async fn run(opts: KqlOptions<'_>, human: bool) -> Result<(), String> {
+    if looks_like_esql(opts.query) {
+        return Err(
+            "this is an ES|QL query, and `kql` would run it as a full-text search that \
+             ignores the time range in its WHERE clause. Run it with \
+             `es-cli esql '<query>'` instead."
+                .to_string(),
+        );
+    }
+
     let client = EsClient::new()?;
     let path = format!("/{}/_search", opts.index);
 
@@ -152,7 +198,7 @@ pub async fn run(opts: KqlOptions<'_>, human: bool) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::uppercase_boolean_operators;
+    use super::{looks_like_esql, uppercase_boolean_operators};
 
     #[test]
     fn uppercases_bare_operators() {
@@ -209,5 +255,35 @@ mod tests {
             "path:a\\ or\\ b OR c:1"
         );
         assert_eq!(uppercase_boolean_operators("a:1\tor\nb:2"), "a:1\tOR\nb:2");
+    }
+
+    #[test]
+    fn recognises_esql_queries() {
+        for query in [
+            "FROM logs | WHERE status == 500 | LIMIT 10",
+            "from logs-* | stats count = count(*) by host",
+            "  FROM logs\n| WHERE @timestamp >= \"2024-01-01T00:00:00Z\"\n| LIMIT 5",
+            "ROW a = 1 | EVAL b = a + 1",
+            "TS metrics | STATS max(cpu)",
+        ] {
+            assert!(looks_like_esql(query), "{query}");
+        }
+    }
+
+    #[test]
+    fn leaves_kql_queries_alone() {
+        for query in [
+            "status:error AND host:prod-*",
+            "from:alice",
+            "from alice",
+            "FROM",
+            "from logs \"a | b\"",
+            "from logs a\\|b",
+            "message:\"FROM logs | LIMIT 1\"",
+            "status:error | host:prod",
+            "",
+        ] {
+            assert!(!looks_like_esql(query), "{query}");
+        }
     }
 }
